@@ -57,3 +57,9 @@ extension. This is a correctness test, not a timing benchmark.
 - An UndefRefError while converting a projected operator can indicate
   that the stock ITensorMPS package was loaded. Check the paths printed
   by the example and verify the sibling checkout and branch.
+
+## Optional experiment
+
+The [LibDDLA and rocBLAS comparison](ddla/README.md) uses the same Julia
+environment. It enables a task-local backend for selected FP64 QN
+contractions. The native example above does not load the bridge.

@@ -85,6 +85,14 @@ function _contract!(
         grouped_contraction_plan,
         executor
     )
+    # Modified by userchba to allow a task-scoped experimental block backend.
+    # Returning false requests the standard path without touching the output.
+    backend = get(task_local_storage(), :NDTensors_block_contraction, nothing)
+    if !isnothing(backend) && backend(
+            R, labelsR, tensor1, labelstensor1, tensor2, labelstensor2, grouped_contraction_plan
+        )
+        return nothing
+    end
     Folds.foreach(grouped_contraction_plan.values, executor) do contraction_plan_group
         # Start by overwriting the block:
         # R .= α .* (tensor1 * tensor2)
