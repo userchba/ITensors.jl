@@ -58,8 +58,13 @@ extension. This is a correctness test, not a timing benchmark.
   that the stock ITensorMPS package was loaded. Check the paths printed
   by the example and verify the sibling checkout and branch.
 
-## Optional experiment
+## Optional experiments
 
 The [LibDDLA and rocBLAS comparison](ddla/README.md) uses the same Julia
 environment. It enables a task-local backend for selected FP64 QN
 contractions. The native example above does not load the bridge.
+
+The [distributed SVD example](distributed/README.md) uses LibDDLA on
+one or four DCUs. It splits an already sharded four-index dense ITensor
+and checks both full reconstruction and the discarded weight after
+truncation. Run the two examples in separate Julia processes.
