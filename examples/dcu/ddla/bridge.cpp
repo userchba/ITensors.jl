@@ -24,21 +24,21 @@ void check(bool ok, const char *s) {
     if (!ok)
         throw std::runtime_error(s);
 }
-void hip_ok(hipError_t e) { check(e == hipSuccess, hipGetErrorString(e)); }
+void hip_ok(GPU_ERR_T e) { check(e == GPU_SUCCESS, gpu_get_error_string(e)); }
 void rb(rocblas_status s) { check(s == rocblas_status_success, "rocBLAS failure"); }
 #ifdef WITH_DDLA
 using namespace ddla;
 using Handle = DdlaHandle_t;
 template <class T> using Buffer = ddla::vector<T>;
-hipStream_t native_stream(Handle h) { return (hipStream_t)ddlaGetStream(h); }
+GPU_STREAM_T native_stream(Handle h) { return (GPU_STREAM_T)ddlaGetStream(h); }
 void sync_device(Handle h) { DDLA_CHECK(ddlaSynchronize(h)); }
 #else
-using Handle = hipStream_t;
-hipStream_t native_stream(Handle h) { return h; }
-void sync_device(Handle h) { hip_ok(hipStreamSynchronize(h)); }
+using Handle = GPU_STREAM_T;
+GPU_STREAM_T native_stream(Handle h) { return h; }
+void sync_device(Handle h) { hip_ok(gpu_stream_sync(h)); }
 template <class T> class Buffer {
     struct Deleter {
-        void operator()(T *ptr) const noexcept { (void)hipFree(ptr); }
+        void operator()(T *ptr) const noexcept { (void)gpu_free(ptr); }
     };
     std::unique_ptr<T, Deleter> ptr;
 
@@ -46,7 +46,7 @@ template <class T> class Buffer {
     explicit Buffer(Handle, size_t n = 0) {
         if (n) {
             void *raw = nullptr;
-            hip_ok(hipMalloc(&raw, n * sizeof(T)));
+            hip_ok(gpu_malloc(&raw, n * sizeof(T)));
             ptr.reset(static_cast<T *>(raw));
         }
     }
@@ -62,7 +62,7 @@ template <class T> Buffer<T> upload(Handle h, const std::vector<T> &x) {
 #ifdef WITH_DDLA
     DDLA_CHECK(ddlaMemcpy(h, out.data(), x.data(), x.size() * sizeof(T)));
 #else
-    hip_ok(hipMemcpy(out.data(), x.data(), x.size() * sizeof(T), hipMemcpyHostToDevice));
+    hip_ok(gpu_memcpy(out.data(), x.data(), x.size() * sizeof(T), gpu_h2d));
 #endif
     return out;
 }
@@ -84,27 +84,81 @@ void validate(const Layout &p, long count, int size) {
     }
     check(prod == count, "bad block");
 }
-#ifndef WITH_DDLA
-// The standalone rocBLAS path never stores workspace addresses in a plan.
-// One synchronized stream owns this scratch space across changing layouts.
+
+// Single shared scratch buffer for BOTH WITH_DDLA and standalone rocBLAS.
+// Avoids duplicating gigabytes of a/b/c buffers across cached plans.
 struct Workspace {
-    Buffer<double> data{nullptr};
+    std::unique_ptr<Buffer<double>> data;
     long capacity = 0;
     void clear() {
-        data = Buffer<double>(nullptr);
+        data.reset();
         capacity = 0;
     }
     double *reserve(Handle h, long size) {
         if (size > capacity) {
             clear();
-            data = Buffer<double>(h, size);
+            data.reset(new Buffer<double>(h, size_t(size)));
             capacity = size;
         }
-        return data.data();
+        return data ? data->data() : nullptr;
     }
 };
 Workspace scratch;
+
+#ifdef WITH_DDLA
+// Single shared pointer/dimension metadata buffer for gemmVbatched.
+struct BatchWorkspace {
+    std::unique_ptr<Buffer<int>> m, n, k;
+    std::unique_ptr<Buffer<double *>> ap, bp, cp;
+    long capacity = 0;
+    void clear() {
+        m.reset();
+        n.reset();
+        k.reset();
+        ap.reset();
+        bp.reset();
+        cp.reset();
+        capacity = 0;
+    }
+    void reserve(Handle h, long nt) {
+        if (nt > capacity) {
+            clear();
+            long next = std::max(nt, 1024L);
+            m.reset(new Buffer<int>(h, size_t(next)));
+            n.reset(new Buffer<int>(h, size_t(next)));
+            k.reset(new Buffer<int>(h, size_t(next)));
+            ap.reset(new Buffer<double *>(h, size_t(next)));
+            bp.reset(new Buffer<double *>(h, size_t(next)));
+            cp.reset(new Buffer<double *>(h, size_t(next)));
+            capacity = next;
+        }
+    }
+};
+BatchWorkspace batch_ws;
 #endif
+
+struct VecWorkspace {
+    std::unique_ptr<Buffer<VecBlock>> blocks;
+    std::unique_ptr<Buffer<double>> partials;
+    long cap_blocks = 0;
+    double host_partials[256];
+    void clear() {
+        blocks.reset();
+        partials.reset();
+        cap_blocks = 0;
+    }
+    void ensure(Handle h, long nb) {
+        if (nb > cap_blocks) {
+            long next = std::max(nb, 1024L);
+            blocks.reset(new Buffer<VecBlock>(h, size_t(next)));
+            cap_blocks = next;
+        }
+        if (!partials)
+            partials.reset(new Buffer<double>(h, 256));
+    }
+};
+VecWorkspace vec_ws;
+
 struct Plan {
     long a_words = 0, b_words = 0, c_words = 0;
     int step, nt, ng;
@@ -114,14 +168,11 @@ struct Plan {
     std::vector<Product> key;
     std::vector<Group> groups;
     Buffer<Item> items;
-    Buffer<int> starts, m, n, k;
-    Buffer<double> a, b, c;
-    Buffer<double *> ap, bp, cp;
+    Buffer<int> starts;
     Plan(Handle h, int pad, const Product *p, int count, int nx, int ny, int nz)
-        : step(pad), nt(count), lengths{nx, ny, nz}, key(p, p + nt), items(h), starts(h), m(h),
-          n(h), k(h), a(h), b(h), c(h), ap(h), bp(h), cp(h) {
+        : step(pad), nt(count), lengths{nx, ny, nz}, key(p, p + nt), items(h), starts(h) {
         std::vector<Item> tmp(nt);
-        std::vector<int> off, M, N, K;
+        std::vector<int> off;
         std::map<int, int> spans;
         std::map<Shape, std::vector<int>> batches;
         auto up = [&](long v) { return int(pad ? ((v + pad - 1) / pad) * pad : v); };
@@ -140,9 +191,6 @@ struct Plan {
                       "inconsistent output");
             }
             tmp[i].op = q;
-            M.push_back(q.m);
-            N.push_back(q.n);
-            K.push_back(q.k);
             scale = scale && q.n == 1 && q.k == 1;
             batches[{up(q.m), up(q.n), up(q.k)}].push_back(i);
         }
@@ -174,31 +222,9 @@ struct Plan {
                     check(na + nb + nc <= (1L << 27), "plan exceeds 1 GiB");
                 }
             }
-#ifndef WITH_DDLA
             a_words = na;
             b_words = nb;
             c_words = nc;
-#else
-            bytes += 8 * (na + nb + nc);
-            a = Buffer<double>(h, na);
-            b = Buffer<double>(h, nb);
-            c = Buffer<double>(h, nc);
-            if (!step) {
-                std::vector<double *> A, B, C;
-                for (const auto &z : tmp) {
-                    A.push_back(a.data() + z.ia);
-                    B.push_back(b.data() + z.ib);
-                    C.push_back(c.data() + z.ic);
-                }
-                m = upload(h, M);
-                n = upload(h, N);
-                k = upload(h, K);
-                ap = upload(h, A);
-                bp = upload(h, B);
-                cp = upload(h, C);
-                sync_device(h);
-            }
-#endif
         }
         starts = upload(h, off);
         items = upload(h, tmp);
@@ -208,22 +234,25 @@ struct Plan {
         auto stream = native_stream(h);
         double *wc = nullptr;
         if (!scale) {
-#ifdef WITH_DDLA
-            double *wa = a.data(), *wb = b.data();
-            wc = c.data();
-#else
             double *wa = scratch.reserve(h, a_words + b_words + c_words);
             double *wb = wa + a_words;
             wc = wb + b_words;
-#endif
             pack(stream, nt, items.data(), x, y, wa, wb);
-            hip_ok(hipGetLastError());
+            hip_ok(gpu_get_last_error());
             if (!step) {
 #ifdef WITH_DDLA
-                gemmVbatched<double>(h, 'N', 'N', m.data(), n.data(), k.data(), 1.,
-                                     const_cast<const double *const *>(ap.data()), m.data(),
-                                     const_cast<const double *const *>(bp.data()), k.data(), 0.,
-                                     cp.data(), m.data(), nt);
+                batch_ws.reserve(h, nt);
+                fill_batch_ptrs(stream, nt, items.data(), wa, wb, wc,
+                                batch_ws.m->data(), batch_ws.n->data(), batch_ws.k->data(),
+                                batch_ws.ap->data(), batch_ws.bp->data(), batch_ws.cp->data());
+                hip_ok(gpu_get_last_error());
+                gemmVbatched<double>(h, 'N', 'N', batch_ws.m->data(), batch_ws.n->data(),
+                                     batch_ws.k->data(), 1.,
+                                     const_cast<const double *const *>(batch_ws.ap->data()),
+                                     batch_ws.m->data(),
+                                     const_cast<const double *const *>(batch_ws.bp->data()),
+                                     batch_ws.k->data(), 0., batch_ws.cp->data(),
+                                     batch_ws.m->data(), nt);
 #else
                 throw std::runtime_error("variable-size GEMM requires WITH_DDLA");
 #endif
@@ -237,7 +266,7 @@ struct Plan {
             }
         }
         finish_products(stream, ng, starts.data(), items.data(), x, y, scale ? nullptr : wc, out);
-        hip_ok(hipGetLastError());
+        hip_ok(gpu_get_last_error());
         sync_device(h);
     }
 };
@@ -253,7 +282,7 @@ struct Context {
     void verify() {
         check(handle && owner == std::this_thread::get_id(), "call from the initializing thread");
         int dev;
-        hip_ok(hipGetDevice(&dev));
+        hip_ok(gpu_get_device(&dev));
         check(dev == device, "device changed");
     }
 };
@@ -271,7 +300,19 @@ template <class F> int guard(F fn) noexcept {
     return -1;
 }
 } // namespace
+
 extern "C" const char *it_error() { return message; }
+extern "C" long long it_scratch_bytes() { return scratch.capacity * 8LL; }
+extern "C" int it_mem_info(long long *free_b, long long *total_b) {
+    return guard([&] {
+        size_t f = 0, t = 0;
+        hip_ok(gpu_mem_get_info(&f, &t));
+        if (free_b)
+            *free_b = static_cast<long long>(f);
+        if (total_b)
+            *total_b = static_cast<long long>(t);
+    });
+}
 extern "C" int it_has_ddla() {
 #ifdef WITH_DDLA
     return 1;
@@ -283,9 +324,9 @@ extern "C" int it_start() {
     return guard([] {
         check(!ctx.handle, "already active");
         int count = 0;
-        hip_ok(hipGetDeviceCount(&count));
+        hip_ok(gpu_get_device_count(&count));
         check(count == 1, "expected one visible DCU");
-        hip_ok(hipGetDevice(&ctx.device));
+        hip_ok(gpu_get_device(&ctx.device));
         ctx.owner = std::this_thread::get_id();
 #ifdef WITH_DDLA
         int done = 0, started = 0, level = 0, main = 0;
@@ -306,7 +347,7 @@ extern "C" int it_start() {
         DDLA_CHECK(ddlaSetCommunication(ctx.handle, DdlaCommunication::CCL));
         DDLA_CHECK(ddlaSet(ctx.handle, MPI_COMM_WORLD, 1, 1, 'R'));
 #else
-        hip_ok(hipStreamCreateWithFlags(&ctx.handle, hipStreamNonBlocking));
+        hip_ok(gpu_stream_create(&ctx.handle, gpu_stream_nonblocking));
 #endif
         rb(rocblas_create_handle(&ctx.roc));
         rb(rocblas_set_stream(ctx.roc, native_stream(ctx.handle)));
@@ -316,9 +357,11 @@ extern "C" int it_clear() {
     return guard([] {
         ctx.verify();
         ctx.cache.clear();
-#ifndef WITH_DDLA
         scratch.clear();
+#ifdef WITH_DDLA
+        batch_ws.clear();
 #endif
+        vec_ws.clear();
         ctx.bytes = 0;
     });
 }
@@ -326,9 +369,11 @@ extern "C" int it_stop() {
     return guard([] {
         ctx.verify();
         ctx.cache.clear();
-#ifndef WITH_DDLA
         scratch.clear();
+#ifdef WITH_DDLA
+        batch_ws.clear();
 #endif
+        vec_ws.clear();
         ctx.bytes = 0;
         rb(rocblas_destroy_handle(ctx.roc));
         ctx.roc = nullptr;
@@ -339,7 +384,7 @@ extern "C" int it_stop() {
             check(MPI_Finalize() == MPI_SUCCESS, "MPI finalize");
         }
 #else
-        hip_ok(hipStreamDestroy(ctx.handle));
+        hip_ok(gpu_stream_destroy(ctx.handle));
 #endif
         ctx.handle = nullptr;
     });
@@ -361,14 +406,76 @@ extern "C" int it_contract(int pad, const Product *ops, int nt, int nx, int ny, 
             q.splice(q.begin(), q, it);
             hit = 1;
         } else {
-            q.emplace_front(ctx.handle, pad, ops, nt, nx, ny, nz);
-            ctx.bytes += q.front().bytes;
-            while (q.size() > 16 || ctx.bytes > (2ULL << 30)) {
+            size_t next_bytes = size_t(nt) * 320ULL;
+            while (!q.empty() && (q.size() >= 16 || ctx.bytes + next_bytes > (256ULL << 20))) {
                 ctx.bytes -= q.back().bytes;
                 q.pop_back();
             }
+            q.emplace_front(ctx.handle, pad, ops, nt, nx, ny, nz);
+            ctx.bytes += q.front().bytes;
         }
         q.front().run(ctx.handle, ctx.roc, x, y, out);
     });
     return result ? result : hit;
+}
+
+extern "C" int it_vec_dot(const VecBlock *blocks, int nb, int nx, int ny, const double *x,
+                          const double *y, double *out_val) {
+    return guard([&] {
+        ctx.verify();
+        check(out_val != nullptr, "null output");
+        if (nb == 0) {
+            *out_val = 0.0;
+            return;
+        }
+        check(blocks && x && y && nb > 0 && nb <= 1000000, "invalid vec_dot args");
+        for (int i = 0; i < nb; ++i) {
+            const auto &vb = blocks[i];
+            check(vb.count >= 0 && (vb.sign == 1 || vb.sign == -1), "bad vec_dot block");
+            check(vb.a_off >= 0 && long(vb.a_off) + vb.count <= nx, "vec_dot a bounds");
+            validate(vb.b, vb.count, ny);
+        }
+        auto stream = native_stream(ctx.handle);
+        vec_ws.ensure(ctx.handle, nb);
+        hip_ok(gpu_memcpy_async(vec_ws.blocks->data(), blocks, size_t(nb) * sizeof(VecBlock),
+                                gpu_h2d, stream));
+        int grid = std::min(nb, 256);
+        launch_vec_dot(stream, grid, nb, vec_ws.blocks->data(), x, y, vec_ws.partials->data());
+        hip_ok(gpu_get_last_error());
+        hip_ok(gpu_memcpy_async(vec_ws.host_partials, vec_ws.partials->data(),
+                                size_t(grid) * sizeof(double), gpu_d2h, stream));
+        sync_device(ctx.handle);
+        double sum = 0.0;
+        for (int i = 0; i < grid; ++i)
+            sum += vec_ws.host_partials[i];
+        *out_val = sum;
+    });
+}
+
+extern "C" int it_vec_axpby(const VecBlock *blocks, int nb, int nr, int nt, double alpha,
+                            double beta, double *r, const double *t) {
+    return guard([&] {
+        ctx.verify();
+        if (nb == 0)
+            return;
+        check(blocks && r && nb > 0 && nb <= 1000000, "invalid vec_axpby args");
+        for (int i = 0; i < nb; ++i) {
+            const auto &vb = blocks[i];
+            check(vb.count >= 0 && (vb.mode == 0 || vb.mode == 1) && (vb.sign == 1 || vb.sign == -1),
+                  "bad vec_axpby block");
+            check(vb.a_off >= 0 && long(vb.a_off) + vb.count <= nr, "vec_axpby r bounds");
+            if (vb.mode == 1) {
+                check(t != nullptr, "null t pointer");
+                validate(vb.b, vb.count, nt);
+            }
+        }
+        auto stream = native_stream(ctx.handle);
+        vec_ws.ensure(ctx.handle, nb);
+        hip_ok(gpu_memcpy_async(vec_ws.blocks->data(), blocks, size_t(nb) * sizeof(VecBlock),
+                                gpu_h2d, stream));
+        int grid = std::min(nb, 1024);
+        launch_vec_axpby(stream, grid, nb, vec_ws.blocks->data(), alpha, beta, r, t);
+        hip_ok(gpu_get_last_error());
+        sync_device(ctx.handle);
+    });
 }

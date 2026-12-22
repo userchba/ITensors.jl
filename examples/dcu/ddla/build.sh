@@ -17,7 +17,7 @@ if [[ "${WITH_DDLA:-0}" == 1 ]]; then
               -I"$lib/src/include" -I"$lib/build/include" "${mpi_cflags[@]}")
     libs+=(-L"$lib/build/src" -lddla "${mpi_link[@]}")
 fi
-"$cxx" "${flags[@]}" --rocm-path="$ROCM_PATH" --offload-arch="${GPU_ARCH:-gfx906}" \
+"$cxx" "${flags[@]}" -D__HIP_PLATFORM_AMD__ --rocm-path="$ROCM_PATH" --offload-arch="${GPU_ARCH:-gfx906}" \
     -x hip -c maps.hip -o maps.o
 "$cxx" "${flags[@]}" -pthread "${defines[@]}" bridge.cpp maps.o -shared \
     -o libitddla.so "${libs[@]}"

@@ -1,22 +1,33 @@
-# Optional block-sparse contractions on one DCU
+# Optional block-sparse contractions and fused vector ops on one DCU
 
 The [native example](../README.md) works without LibDDLA, MPI or this
-library. This experiment replaces the execution of a group of block
-products inside NDTensors. ITensors still handles QNs, the contraction
-order and DMRG. The default build uses HIP and rocBLAS only.
+library. This experiment replaces the execution of block-sparse matrix
+contractions inside NDTensors and (when explicitly opted in) Krylov vector
+operations in `VectorInterface` / `ITensors.inner`. ITensors still handles
+QNs, the contraction order and DMRG. The default build uses HIP and rocBLAS
+only.
 
-* With the optional LibDDLA build, `Backend(pad = 0)` packs matrices
-  and runs variable-size FP64 GEMMs.
-* `Backend(pad = 16)` rounds each dimension up to a multiple of 16,
-  groups equal shapes and uses rocBLAS strided batched GEMMs.
+* With the optional LibDDLA build, `Backend(pad = 0)` packs matrices,
+  populates variable-batch pointer arrays on-device via
+  `fill_batch_ptrs_kernel`, and runs variable-size FP64 GEMMs.
+* `Backend(pad = 16)` (or `32` / `64`) rounds each dimension up to a multiple
+  of the step, groups equal shapes and uses rocBLAS strided batched GEMMs.
 * For both modes, one HIP kernel reduces signed contributions per output
   block. When every product has N = K = 1, that kernel applies the scalar
   factors directly.
-
-Inside the session, `Backend()` selects padding 32 in the standalone
-build and variable-size GEMMs in the LibDDLA build. Use explicit padding
-to compare algorithms. The LibDDLA build shares its workspace allocator
-and stream between both modes.
+* Both builds share a single high-water packed scratch buffer across cached
+  plans (and a single pointer/dimension metadata buffer in the LibDDLA build).
+  Plan metadata uses an evict-before-allocate cap of 16 plans / 256 MiB.
+* Calling `ITensorDDLA.install_vector_hooks!()` and running with
+  `Backend(; vec_opt = true)` replaces per-block `inner`, `scale!`, `add!`,
+  and `add` launches with flat BLAS calls (matching layouts) or fused
+  single-launch kernels (`vec_dot_kernel`, `vec_axpby_kernel`). Without
+  calling `install_vector_hooks!()` or outside `execute(b)` with
+  `vec_opt = true`, calls use stock ITensors behavior.
+* `gpu_compat.h` keeps the kernel translation unit single-source across HIP
+  and CUDA (no vendor conditionals inside kernel bodies or hard-coded warp
+  widths). Only the HIP backend (`gfx906`, DTK 25.04.3) has been built and
+  measured; the CUDA path has not yet been built or run on hardware.
 
 ## Build and test
 
@@ -46,45 +57,43 @@ export OMPI_MCA_pml=ob1 OMPI_MCA_btl=self,tcp
 mpirun -np 1 --bind-to none julia --startup-file=no --project=.. check.jl --sweep
 ```
 
-The test compares two inputs against the CPU, verifies cache reuse and
-native fallback, and optionally checks a full four-site Hubbard sweep.
-The following example assumes initialized DCU tensors `H` and `psi`,
-a single visible DCU and a fresh process.
+To enable the fused vector ops and device memory-pool guard in a DMRG sweep:
 
 ```julia
 using AMDGPU, ITensors, ITensorMPS
 include("ITensorDDLA.jl")
 ITensors.disable_threaded_blocksparse()
 AMDGPU.allowscalar(false)
+ITensorDDLA.install_vector_hooks!()
 energy, state = ITensorDDLA.session() do
-    b = ITensorDDLA.Backend()
+    b = ITensorDDLA.Backend(; vec_opt = true, min_free_bytes = 2 << 30)
     result = ITensorDDLA.execute(b) do
-        dmrg(H, psi; nsweeps = 1, maxdim = 64, outputlevel = 0)
+        dmrg(H, psi; nsweeps = 1, maxdim = 2048, which_decomp = "svd", outputlevel = 0)
     end
-    @show b.calls b.hits b.skipped
+    @show b.calls b.hits b.skipped b.vec_dots b.vec_axpbys b.vec_scales b.reclaims
     return result
 end
 ```
 
 ## Limits
 
-- Run on the main thread. The LibDDLA build needs one MPI rank and
-  initializes and finalizes MPI if it owns MPI. Use one session per process.
-  An existing MPI environment must support at least MPI_THREAD_FUNNELED.
-  Concurrent execution and switching devices are unsupported.
-- The task-local callback is experimental. Other tasks use normal
-  NDTensors dispatch. Only flat FP64 ROCArray storage with up to six
-  labels per tensor and 32-bit offsets is supported. Scalar outputs,
-  unsupported layouts and oversized packed buffers fall back to NDTensors.
-  A backend error during execution stops the calculation.
-- Each call rebuilds block descriptors and synchronizes streams. Up to 16
-  matching plans are retained with an estimated 2 GiB budget and a 1 GiB
-  packed-data limit per plan. The standalone build shares a single packed
-  workspace across layouts. The LibDDLA build retains its packed buffers
-  with the plans. Neither stores Julia input or output pointers. Use
-  `ITensorDDLA.clear!()` inside the session to release cached plans and
-  workspaces.
-- SVD, truncation, vector algebra and environment management keep the
-  existing implementation. The AMDGPU SVD extension can use the host.
-  Measure complete sweeps with representative bond sizes before enabling
-  this experiment for a workload.
+- Run on the main thread. Always call `ITensors.disable_threaded_blocksparse()`
+  before GPU execution so per-thread rocBLAS handles are not leaked across
+  Julia threads. Call `ITensorDDLA.install_vector_hooks!()` at top level
+  (before calling `dmrg` or `inner`) to avoid Julia world-age lag.
+- On DTK 25.04.3, `librocsolver.so` triggers a reproducible `VMFault` in
+  `factorize_eigen` when `cutoff > 1e-12` and `χ >= 512` (also reproduced with
+  stock ITensors + AMDGPU.jl). Pass `which_decomp = "svd"` on GPU sweeps.
+- The LibDDLA build needs one MPI rank and initializes and finalizes MPI if
+  it owns MPI. Use one session per process and `MPI_THREAD_FUNNELED` or higher.
+- Only flat FP64 ROCArray storage with up to six labels per tensor and 32-bit
+  offsets is supported. Scalar outputs, complex tensors, auto-fermion mode,
+  aliased non-identical updates, unsupported layouts and oversized packed
+  buffers fall back to NDTensors.
+- `min_free_bytes` triggers `GC.gc(false)` and `AMDGPU.HIP.reclaim(0)` (and
+  `clear!()` plus full GC if still short) between contractions when device
+  free memory drops below `min_free_bytes + growth`. At `cutoff = 0.0, χ = 2048`
+  on 16 GiB HBM2, AMDGPU.jl pool retention can still push peaks close to the
+  device limit.
+- SVD, truncation and environment management keep the existing implementation.
+  The AMDGPU SVD extension falls back to the host.
