@@ -24,6 +24,13 @@ only.
   single-launch kernels (`vec_dot_kernel`, `vec_axpby_kernel`). Without
   calling `install_vector_hooks!()` or outside `execute(b)` with
   `vec_opt = true`, calls use stock ITensors behavior.
+* Calling `ParBlockSVD.install_svd_hook!()` (from `par_svd.jl`) and wrapping
+  execution in `ParBlockSVD.with_par_svd()` replaces per-block host-fallback
+  SVD with one bulk D2H transfer, LPT-scheduled host SVDs across
+  `Threads.nthreads()` threads (keep `BLAS.set_num_threads(1)` and zero GPU
+  calls in worker threads), host-side truncation and arrow/fermion signs, and
+  three bulk H2D transfers. Without installing the hook or outside
+  `with_par_svd()`, calls dispatch verbatim to stock `NDTensors.svd`.
 * `gpu_compat.h` keeps the kernel translation unit single-source across HIP
   and CUDA (no vendor conditionals inside kernel bodies or hard-coded warp
   widths). Only the HIP backend (`gfx906`, DTK 25.04.3) has been built and
@@ -62,15 +69,19 @@ To enable the fused vector ops and device memory-pool guard in a DMRG sweep:
 ```julia
 using AMDGPU, ITensors, ITensorMPS
 include("ITensorDDLA.jl")
+include("par_svd.jl")
 ITensors.disable_threaded_blocksparse()
 AMDGPU.allowscalar(false)
 ITensorDDLA.install_vector_hooks!()
+ParBlockSVD.install_svd_hook!()
 energy, state = ITensorDDLA.session() do
-    b = ITensorDDLA.Backend(; vec_opt = true, min_free_bytes = 2 << 30)
-    result = ITensorDDLA.execute(b) do
-        dmrg(H, psi; nsweeps = 1, maxdim = 2048, which_decomp = "svd", outputlevel = 0)
+    b = ITensorDDLA.Backend(; vec_opt = true, min_free_bytes = 3 << 30)
+    result = ParBlockSVD.with_par_svd() do
+        ITensorDDLA.execute(b) do
+            dmrg(H, psi; nsweeps = 1, maxdim = 2048, which_decomp = "svd", outputlevel = 0)
+        end
     end
-    @show b.calls b.hits b.skipped b.vec_dots b.vec_axpbys b.vec_scales b.reclaims
+    @show b.calls b.hits b.skipped b.vec_dots b.vec_axpbys b.vec_scales b.reclaims ParBlockSVD.svd_calls[]
     return result
 end
 ```
@@ -79,8 +90,9 @@ end
 
 - Run on the main thread. Always call `ITensors.disable_threaded_blocksparse()`
   before GPU execution so per-thread rocBLAS handles are not leaked across
-  Julia threads. Call `ITensorDDLA.install_vector_hooks!()` at top level
-  (before calling `dmrg` or `inner`) to avoid Julia world-age lag.
+  Julia threads. Call `ITensorDDLA.install_vector_hooks!()` and
+  `ParBlockSVD.install_svd_hook!()` at top level (before calling `dmrg`, `svd`,
+  or `inner`) to avoid Julia world-age lag.
 - On DTK 25.04.3, `librocsolver.so` triggers a reproducible `VMFault` in
   `factorize_eigen` when `cutoff > 1e-12` and `χ >= 512` (also reproduced with
   stock ITensors + AMDGPU.jl). Pass `which_decomp = "svd"` on GPU sweeps.
@@ -95,5 +107,8 @@ end
   free memory drops below `min_free_bytes + growth`. At `cutoff = 0.0, χ = 2048`
   on 16 GiB HBM2, AMDGPU.jl pool retention can still push peaks close to the
   device limit.
-- SVD, truncation and environment management keep the existing implementation.
-  The AMDGPU SVD extension falls back to the host.
+- `ParBlockSVD` targets `Float64` order-2 `BlockSparse` tensors (1D/2D
+  `U(1)×U(1)` QN-conserving sweeps where `max_blk ≈ 0.35χ`). For dense no-QN
+  bonds (`n >= 4096`), use the [distributed `pgesvd` example](../distributed/README.md).
+- Environment management keeps the existing implementation. Without
+  `ParBlockSVD`, the AMDGPU SVD extension falls back to serial host SVD.

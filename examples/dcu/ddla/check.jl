@@ -4,7 +4,9 @@ using Test, LinearAlgebra, Random, AMDGPU, ITensors, ITensorMPS, NDTensors
 using NDTensors.AMDGPUExtensions: roc
 using NDTensors.GPUArraysCoreExtensions: cpu
 include("ITensorDDLA.jl")
+include("par_svd.jl")
 const D = ITensorDDLA
+const PS = ParBlockSVD
 
 BLAS.set_num_threads(1)
 NDTensors.Strided.disable_threads()
@@ -100,17 +102,37 @@ function check()
         @test b_mem.reclaims == 1
     end
     if "--sweep" in ARGS
+        PS.install_svd_hook!()
+        PS.install_svd_hook!() # idempotent
         Base.invokelatest() do
-            @testset "DMRG sweep" begin
+            @testset "Sector-parallel SVD and DMRG sweep" begin
+                phi = psi[2] * psi[3]
+                Linds = commoninds(phi, (inds(psi[2])[1], inds(psi[2])[2]))
+                ref = svd(phi, Linds...; maxdim = 16, cutoff = 0.0)
+                got_cpu = PS.with_par_svd() do
+                    svd(phi, Linds...; maxdim = 16, cutoff = 0.0)
+                end
+                got_gpu = PS.with_par_svd() do
+                    svd(roc(phi), Linds...; maxdim = 16, cutoff = 0.0)
+                end
+                @test isapprox(norm(got_cpu.U * got_cpu.S * got_cpu.V - phi), 0.0; atol = 1e-12)
+                @test isapprox(norm(cpu(got_gpu.U) * cpu(got_gpu.S) * cpu(got_gpu.V) - phi), 0.0; atol = 1e-12)
+                @test maximum(abs.(ref.spec.eigs .- got_cpu.spec.eigs)) < 1e-12
+                @test maximum(abs.(ref.spec.eigs .- got_gpu.spec.eigs)) < 1e-12
+
                 opts = (; nsweeps = 1, maxdim = 8, cutoff = 1e-12, which_decomp = "svd", outputlevel = 0)
                 e, _ = dmrg(H, deepcopy(psi); opts...)
                 b = D.Backend(; vec_opt = true)
-                de, y = D.execute(b) do
-                    dmrg(roc(H), roc(psi); opts...)
+                PS.svd_calls[] = 0
+                de, y = PS.with_par_svd() do
+                    D.execute(b) do
+                        dmrg(roc(H), roc(psi); opts...)
+                    end
                 end
                 AMDGPU.synchronize()
                 @test all(device_tensor, y)
                 @test b.calls > 0 && b.vec_dots > 0 && b.vec_axpbys > 0 && b.vec_scales > 0
+                @test PS.svd_calls[] > 0
                 @test isapprox(de, e; atol = 1e-9, rtol = 1e-9)
             end
         end
